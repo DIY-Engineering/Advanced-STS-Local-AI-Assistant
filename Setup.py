@@ -231,7 +231,8 @@ PIP_PACKAGES = [
     # Media
     "pillow==12.0.0",
     "matplotlib==3.10.7",
-    "yt-dlp==2025.12.8",
+    "yt-dlp[default]>=2025.12.8",
+    "deno==2.9.8",
     # Text Processing
     "regex==2025.11.3",
     "inflect==7.5.0",
