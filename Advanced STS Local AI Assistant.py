@@ -1414,30 +1414,31 @@ class TTSEngine:
     === Decoupled from GUI — communicates via callbacks and threading.Events ===
     """
 
-    def __init__(self, vu_output_signal, volume_getter, language_getter, output_device_getter):
+    def __init__(self, vu_output_signal, volume_getter, language_getter, output_device_getter, params_getter):
         """
         Args:
             vu_output_signal      : pyqtSignal(int) — for VU meter updates
             volume_getter         : callable() → int — returns current volume level (0-100)
             language_getter       : callable() → str — returns current whisper language
             output_device_getter  : callable() → int|None — returns output device index
+            params_getter         : callable() → dict — returns current XTTS params
+                                    (temperature, top_p, top_k, speed, chunk_size) read from the GUI
         """
         # === Callbacks & signals from GUI ===
         self.vu_output_signal      = vu_output_signal
         self.get_volume            = volume_getter
         self.get_language          = language_getter
         self.get_output_device     = output_device_getter
+        self.get_params            = params_getter
 
         # === Model state ===
         self.coqui_model           = None
         self.speaker_latents       = None
         self.coqui_device          = "cuda" if torch.cuda.is_available() else "cpu"
 
-        # === TTS parameters (updated from GUI sliders) ===
-        self.coqui_temperature       = 0.7
-        self.coqui_speed             = 1.0
-        self.coqui_stream_chunk_size = 350
+        # === TTS parameters are read from the GUI at synthesis time via params_getter (single source of truth) ===
         self.selected_coqui_sample   = ""
+        self._model_device           = None   # === Device the loaded model currently lives on ===
 
         # === Threading primitives ===
         self.tts_queue     = queue.Queue()
@@ -1596,15 +1597,24 @@ class TTSEngine:
                     if language == "auto":
                         language = "en"
 
+                    # === Read live slider values from the GUI (snapshot per utterance) ===
+                    params = self.get_params()
+                    logging.info(
+                        f"🐸 XTTS Params: temp={params['temperature']:.2f} top_p={params['top_p']:.2f} "
+                        f"top_k={params['top_k']} speed={params['speed']:.1f} chunk={params['chunk_size']}"
+                    )
+
                     audio_chunks = self.coqui_model.inference_stream(
                         text=text_for_tts,
                         language=language,
                         gpt_cond_latent=self.speaker_latents[0],
                         speaker_embedding=self.speaker_latents[1],
-                        stream_chunk_size=self.coqui_stream_chunk_size,
-                        temperature=self.coqui_temperature,
+                        stream_chunk_size=params["chunk_size"],
+                        temperature=params["temperature"],
+                        top_p=params["top_p"],
+                        top_k=params["top_k"],
                         enable_text_splitting=True,
-                        speed=self.coqui_speed
+                        speed=params["speed"]
                     )
 
                     # === Playback queue — decouples GPU generation from audio playback ===
@@ -1728,7 +1738,11 @@ class TTSEngine:
     # ========================
 
     def _ensure_model_loaded(self):
-        """Load XTTS model if not already in memory."""
+        """Load XTTS model if not in memory, or reload it if the target device changed (GUI radio buttons)."""
+        if self.coqui_model is not None and self._model_device != self.coqui_device:
+            logging.info(f"🐸 XTTS Device Changed ({self._model_device} → {self.coqui_device}) — Reloading Model.")
+            self.coqui_model     = None
+            self.speaker_latents = None   # === Latents live on the old device — must be recomputed ===
         if self.coqui_model is None:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1737,7 +1751,8 @@ class TTSEngine:
             self.coqui_model = Xtts.init_from_config(config)
             self.coqui_model.load_checkpoint(config, checkpoint_dir=COQUI_MODELS_DIR, eval=True)
             self.coqui_model.to(self.coqui_device)
-            logging.info("🐸 XTTS Model Loaded.")
+            self._model_device = self.coqui_device
+            logging.info(f"🐸 XTTS Model Loaded On {self._model_device}.")
 
     def _ensure_latents(self):
         """Calculate speaker latents if not cached."""
@@ -2048,7 +2063,7 @@ class LLMClient:
             init_result = self.mcp_request_with_retry("initialize", {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "clientInfo": {"name": "Advanced-STS-Local-AI-Assistant", "version": "0.1.11 Beta"}
+                "clientInfo": {"name": "Advanced-STS-Local-AI-Assistant", "version": "0.1.12 Beta"}
             })
 
             if not init_result:
@@ -2415,7 +2430,7 @@ class AIAssistantGUI(QMainWindow):
         super().__init__()
         
         # ====== INITIALIZE GUI ======
-        self.setWindowTitle("= Advanced STS Local AI Assistant 0.1.11 Beta =")
+        self.setWindowTitle("= Advanced STS Local AI Assistant 0.1.12 Beta =")
         self.setGeometry(0, 0, 1326, 663)
         self.setFixedSize(1326, 663)
         
@@ -2490,7 +2505,14 @@ class AIAssistantGUI(QMainWindow):
             vu_output_signal     = self.vu_output_signal,
             volume_getter        = lambda: self.volume_level,
             language_getter      = lambda: self.whisper_language,
-            output_device_getter = self._get_tts_output_device_index
+            output_device_getter = self._get_tts_output_device_index,
+            params_getter        = lambda: {
+                "temperature": self.coqui_temperature,
+                "top_p":       self.coqui_top_p,
+                "top_k":       self.coqui_top_k,
+                "speed":       self.coqui_speed,
+                "chunk_size":  self.coqui_stream_chunk_size,
+            }
         )
 
         # === ProfileManager — handles profile JSON I/O and path management ===
@@ -4285,7 +4307,7 @@ class AIAssistantGUI(QMainWindow):
         dialog.move(x, y)
 
         # === Version ===
-        version_label = QLabel("Version: 0.1.11 Beta", dialog)
+        version_label = QLabel("Version: 0.1.12 Beta", dialog)
         version_label.setGeometry(140, 2, 200, 20)
         version_label.setStyleSheet("color: #FFFF96; font-weight: bold; font-size: 10pt;")
 
