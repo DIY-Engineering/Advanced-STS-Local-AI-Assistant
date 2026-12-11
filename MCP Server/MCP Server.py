@@ -1,10 +1,10 @@
 """
-MCP RPC 2.0 Server 0.1.1 Beta
+MCP RPC 2.0 Server 0.1.2 Beta
 All core classes merged into a single file.
 Plugins raman separate in Plugins/ pentru extensibilitate maxima.
 
-Run: python "MCP RPC 2.0 Server 0.1.1 Beta.py"         (GUI mode)
-Run: python "MCP RPC 2.0 Server 0.1.1 Beta.py" --no-gui (CLI mode)
+Run: python "MCP RPC 2.0 Server 0.1.2 Beta.py"         (GUI mode)
+Run: python "MCP RPC 2.0 Server 0.1.2 Beta.py" --no-gui (CLI mode)
 """
 
 import sys
@@ -15,6 +15,7 @@ import socketserver
 import logging
 import requests
 import importlib.util
+from urllib.parse import urlparse
 from abc import ABC, abstractmethod
 from typing import Dict, List, Any, Optional, Tuple
 
@@ -207,7 +208,7 @@ class BasePlugin(ABC):
         self.enabled        = self.manifest.get("enabled", True)
 
         self.name         = self.manifest.get("name", "unknown")
-        self.version      = self.manifest.get("version", "0.1.1 Beta")
+        self.version      = self.manifest.get("version", "0.1.2 Beta")
         self.display_name = self.manifest.get("display_name", self.name)
         self.description  = self.manifest.get("description", "")
         self.author       = self.manifest.get("author", "Nechifor Marian")
@@ -423,9 +424,35 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass   # === Supress BaseHTTPRequestHandler log ===
 
+    # === Max accepted request body (bytes) ===
+    MAX_BODY_BYTES = 1024 * 1024
+
     def do_POST(self):
         try:
-            content_length = int(self.headers['Content-Length'])
+            # === Security gate: Host, Origin, Content-Type (blocks browser CSRF / DNS rebinding) ===
+            if not self._host_allowed():
+                self._send_error(403, "Forbidden host")
+                return
+            origin_hdr = self.headers.get('Origin')
+            if origin_hdr is not None and not self._is_allowed_origin(origin_hdr):
+                logging.warning(f"Blocked request from untrusted origin: {origin_hdr!r}")
+                self._send_error(403, "Forbidden origin")
+                return
+            ctype = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+            if ctype != 'application/json':
+                self._send_error(415, "Content-Type must be application/json")
+                return
+
+            # === Safe Content-Length parsing with size limit ===
+            try:
+                content_length = int(self.headers.get('Content-Length', ''))
+            except ValueError:
+                self._send_error(411, "Valid Content-Length required")
+                return
+            if content_length < 0 or content_length > self.MAX_BODY_BYTES:
+                self._send_error(413, "Request body too large")
+                return
+
             body    = self.rfile.read(content_length)
             request = json.loads(body.decode('utf-8'))
 
@@ -450,8 +477,15 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             self._send_error(500, f"Internal error: {str(e)}")
 
     def do_OPTIONS(self):
-        self.send_response(200)
+        # === Preflight: refuse untrusted Host/Origin, no CORS headers granted ===
+        if not self._host_allowed():
+            self._send_error(403, "Forbidden host")
+            return
         origin = self.headers.get('Origin', '')
+        if origin and not self._is_allowed_origin(origin):
+            self._send_error(403, "Forbidden origin")
+            return
+        self.send_response(200)
         self.send_header('Access-Control-Allow-Origin',
                          origin if self._is_allowed_origin(origin) else 'http://localhost')
         self.send_header('Access-Control-Allow-Methods', 'POST, OPTIONS')
@@ -460,12 +494,31 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         self.send_header('Access-Control-Max-Age', '86400')
         self.end_headers()
 
+    # === Hostnames treated as local ===
+    _LOCAL_HOSTNAMES = {"localhost", "127.0.0.1", "::1"}
+
     def _is_allowed_origin(self, origin: str) -> bool:
+        # === Exact hostname match only (startswith accepted http://localhost.evil.com) ===
+        # === Applies in every network mode: the server serves no web pages, so no remote browser origin is legitimate ===
+        try:
+            parsed = urlparse(origin)
+            hostname = (parsed.hostname or '').lower()
+        except ValueError:
+            return False
+        return parsed.scheme in ('http', 'https') and hostname in self._LOCAL_HOSTNAMES
+
+    def _host_allowed(self) -> bool:
+        # === DNS rebinding guard: Host header must be a known local name (localhost mode only) ===
         mode = _config_manager.get("network_mode", "localhost") if _config_manager else "localhost"
         if mode == "lan":
-            return True
-        return (origin.startswith('http://localhost') or
-                origin.startswith('http://127.0.0.1'))
+            return True   # LAN IPs are not known in advance
+        host_hdr = (self.headers.get('Host') or '').strip().lower()
+        if host_hdr.startswith('['):                       # IPv6 literal, e.g. [::1]:8765
+            hostname = host_hdr[1:].split(']', 1)[0]
+        else:
+            hostname = host_hdr.rsplit(':', 1)[0] if ':' in host_hdr else host_hdr
+        configured = str(_config_manager.get("server_host", "127.0.0.1")).lower() if _config_manager else "127.0.0.1"
+        return hostname in self._LOCAL_HOSTNAMES or hostname == configured
 
     def _send_error(self, status: int, message: str):
         resp = {"jsonrpc": "2.0", "error": {"code": -32603, "message": message}, "id": None}
@@ -511,7 +564,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                 "prompts": {"listChanged": False},
                 "tools":   {"listChanged": False}
             },
-            "serverInfo": {"name": "MCP Server (Plugin-Based)", "version": "0.1.1 Beta"}
+            "serverInfo": {"name": "MCP Server (Plugin-Based)", "version": "0.1.2 Beta"}
         }
 
     def _handle_prompts_list(self):
@@ -559,7 +612,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
         enabled = [p.display_name for p in plugins if p.enabled]
         return {
             "status": "running",
-            "version": "0.1.1 Beta",
+            "version": "0.1.2 Beta",
             "plugins_total": len(plugins),
             "plugins_enabled": len(enabled),
             "enabled_plugins": enabled
@@ -647,7 +700,7 @@ class MCPServerGUI(QMainWindow):
     # ===== UI Setup ======
 
     def _init_ui(self):
-        self.setWindowTitle("= MCP RPC 2.0 Server 0.1.1 Beta =")
+        self.setWindowTitle("= MCP RPC 2.0 Server 0.1.2 Beta =")
         self.setStyleSheet("QMainWindow { background-color: #191919; }")
         central = QWidget()
         self.setCentralWidget(central)
