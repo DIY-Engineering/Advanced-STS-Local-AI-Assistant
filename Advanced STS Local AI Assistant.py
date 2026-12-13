@@ -251,10 +251,33 @@ class SystemMonitorWorker(QObject):
         self._running = False
         self._tick = 0
 
+        # === nvidia-smi availability — checked once, GPU metrics disabled if missing ===
+        self._smi_available = shutil.which('nvidia-smi') is not None
+        self._smi_warned    = False
+        if not self._smi_available:
+            logging.info("nvidia-smi not found — GPU metrics disabled")
+
         # === Cached GPU values — updated every 4th tick ===
         self._gpu_util     = -1.0   # -1 = N/A
         self._vram_percent = -1.0
         self._vram_total   = -1.0
+
+    @staticmethod
+    def _parse_nvidia_smi(output):
+        """
+        Parses 'utilization.gpu,memory.used,memory.total' CSV (nounits) — uses the FIRST line (GPU 0).
+        Returns (gpu_util_percent, vram_percent, vram_total_mb). Raises ValueError on unusable output
+        (empty output, too few fields, '[N/A]' / '[Not Supported]' values).
+        """
+        lines = [ln.strip() for ln in output.strip().splitlines() if ln.strip()]
+        if not lines:
+            raise ValueError("empty nvidia-smi output")
+        parts = [p.strip() for p in lines[0].split(',')]
+        if len(parts) < 3:
+            raise ValueError(f"unexpected nvidia-smi line: {lines[0]!r}")
+        gpu_util, vram_used, vram_total = (float(p) for p in parts[:3])
+        vram_percent = (vram_used / vram_total * 100) if vram_total > 0 else 0.0
+        return gpu_util, vram_percent, vram_total
 
     def start_monitoring(self):
         """Entry point — called by QThread.started signal"""
@@ -271,23 +294,24 @@ class SystemMonitorWorker(QObject):
                 self._tick += 1
                 if self._tick >= 4:
                     self._tick = 0
-                    try:
-                        output = subprocess.check_output(
-                            ['nvidia-smi',
-                             '--query-gpu=utilization.gpu,memory.used,memory.total',
-                             '--format=csv,noheader,nounits'],
-                            timeout=1
-                        ).decode().strip()
-                        parts = output.split(',')
-                        gpu_util     = float(parts[0].strip())
-                        vram_used    = float(parts[1].strip())
-                        vram_total   = float(parts[2].strip())
-                        vram_percent = (vram_used / vram_total * 100) if vram_total > 0 else 0
-                        self._gpu_util     = gpu_util
-                        self._vram_percent = vram_percent
-                        self._vram_total   = vram_total / 1024  # MB → GB
-                    except Exception:
-                        pass  # Keep previous cached values
+                    if self._smi_available:
+                        try:
+                            output = subprocess.check_output(
+                                ['nvidia-smi', '-i', '0',
+                                 '--query-gpu=utilization.gpu,memory.used,memory.total',
+                                 '--format=csv,noheader,nounits'],
+                                timeout=1
+                            ).decode(errors="replace")
+                            gpu_util, vram_percent, vram_total_mb = self._parse_nvidia_smi(output)
+                            self._gpu_util     = gpu_util
+                            self._vram_percent = vram_percent
+                            self._vram_total   = vram_total_mb / 1024  # MB → GB
+                            self._smi_warned   = False
+                        except Exception as e:
+                            # === Keep previous cached values, log only once per failure streak ===
+                            if not self._smi_warned:
+                                logging.warning(f"nvidia-smi query failed: {type(e).__name__}: {e}")
+                                self._smi_warned = True
 
                 self.metrics_ready.emit(
                     cpu_percent, sram_percent, sram_total_gb,
@@ -1191,15 +1215,15 @@ class AudioProcessor:
             speech_detected_frames = 0
             silence_detected_frames = 0
 
-            cfg = self.get_config()
-            min_speech_frames  = int(cfg["vad_min_speech_duration"] * RATE / VAD_WINDOW_SIZE)
-            min_silence_frames = int(cfg["vad_min_silence_duration"] * RATE / VAD_WINDOW_SIZE)
-
             if self.vad_model is None:
                 self.init_silero_vad()
 
             while not self.stop_event.is_set():
                 cfg = self.get_config()
+
+                # === Recomputed every iteration so the VAD duration sliders take effect live ===
+                min_speech_frames  = int(cfg["vad_min_speech_duration"] * RATE / VAD_WINDOW_SIZE)
+                min_silence_frames = int(cfg["vad_min_silence_duration"] * RATE / VAD_WINDOW_SIZE)
 
                 # === PAUSE LOGIC — discard buffer to prevent echo ===
                 if self.recording_paused and not self.is_real_talk():
@@ -2063,7 +2087,7 @@ class LLMClient:
             init_result = self.mcp_request_with_retry("initialize", {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "clientInfo": {"name": "Advanced-STS-Local-AI-Assistant", "version": "0.1.12 Beta"}
+                "clientInfo": {"name": "Advanced-STS-Local-AI-Assistant", "version": "0.1.13 Beta"}
             })
 
             if not init_result:
@@ -2204,11 +2228,13 @@ class LLMClient:
             last_result = results[-1]
             tool_name   = last_result.get("tool", "")
             result_data = last_result.get("result", {})
+            logging.warning(f"⚠️ MCP Chain: Empty LLM Text — Using Synthetic Message For Tool '{tool_name}'")
             if result_data.get("ok"):
                 clean_response = f"Done — {tool_name} completed successfully."
             else:
                 clean_response = f"Something went wrong with {tool_name}."
         elif not clean_response:
+            logging.warning("⚠️ MCP Chain: Empty LLM Text And No Tool Results — Using Fallback 'Done.'")
             clean_response = "Done."
 
         logging.info(f"✅ MCP Chain Finished After {len(conversation)//2} Iterations")
@@ -2430,7 +2456,7 @@ class AIAssistantGUI(QMainWindow):
         super().__init__()
         
         # ====== INITIALIZE GUI ======
-        self.setWindowTitle("= Advanced STS Local AI Assistant 0.1.12 Beta =")
+        self.setWindowTitle("= Advanced STS Local AI Assistant 0.1.13 Beta =")
         self.setGeometry(0, 0, 1326, 663)
         self.setFixedSize(1326, 663)
         
@@ -2451,7 +2477,6 @@ class AIAssistantGUI(QMainWindow):
         self.selected_mic = ""
         self.selected_output_device = ""
         self.selected_lm_model = ""
-        self.selected_coqui_sample = ""
         self.volume_level = 100
         self.mic_volume = 100
         self.coqui_temperature = 0.7
@@ -4307,7 +4332,7 @@ class AIAssistantGUI(QMainWindow):
         dialog.move(x, y)
 
         # === Version ===
-        version_label = QLabel("Version: 0.1.12 Beta", dialog)
+        version_label = QLabel("Version: 0.1.13 Beta", dialog)
         version_label.setGeometry(140, 2, 200, 20)
         version_label.setStyleSheet("color: #FFFF96; font-weight: bold; font-size: 10pt;")
 
@@ -4718,11 +4743,13 @@ class AIAssistantGUI(QMainWindow):
 
         self.coqui_device = "cuda" if torch.cuda.is_available() else "cpu"
         self.coqui_device_group.button(0 if self.coqui_device == "cuda" else 1).setChecked(True)
-        self.coqui_sample = "EN Jarvis (Paul Bettany).wav"
-        self.selected_coqui_sample = "EN Jarvis (Paul Bettany).wav"
-        idx = self.coqui_dropdown.findText("EN Jarvis (Paul Bettany).wav")
+        # === Default voice sample — applied explicitly, does not rely on currentTextChanged firing ===
+        default_sample = "EN Jarvis (Paul Bettany).wav"
+        idx = self.coqui_dropdown.findText(default_sample)
         if idx >= 0:
             self.coqui_dropdown.setCurrentIndex(idx)
+            if self.tts.selected_coqui_sample != default_sample:
+                self.update_coqui_sample(default_sample)
 
         self.wake_word = "Jarvis"
         self.wake_word_entry.setText("Jarvis")
