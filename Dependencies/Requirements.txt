@@ -5,14 +5,15 @@
 # Install with: pip install -r requirements.txt
 # ====================================================================================
 
-###############################################################
-#  Python 3.12.6 X64                                          #
-#  LM-Studio 0.4.1                                            #
-#  nVidia GPU With Latest Driver (Starting from GTX1060 6GB)  #
-#  nVidia CUDA 12.8                                           #
-#  nVidia CUDDN 9.12                                          #
-#  VS Build tools                                             #
-###############################################################
+##################################################################
+#  Python 3.12.6 X64                                             #
+#  LM-Studio 0.4.1                                               #
+#  nVidia GPU With Latest Driver (Starting from GTX1060 6GB)     #
+#  nVidia CUDA 12.8                                              #
+#  nVidia CUDDN 9.12                                             #
+#  nVidia RTX Voice 0.5.12.6 Updated (used for "Real Talk" mode) #
+#  VS Build tools                                                #
+##################################################################
 
 # ============ GUI ============
 
@@ -33,8 +34,10 @@ PyAudio==0.2.14
 pydub==0.25.1
 soundfile==0.13.1
 audioread==3.1.0
+pywebrtc-audio==0.2.0
+soxr==1.0.0
 
-# ============ Tavily APIs (Web Search) ============
+# ============ Tavily APIs (Web Search) ============= 
 
 tavily==1.1.0
 
@@ -84,6 +87,7 @@ spacy==3.8.9
 # ============ ANTHROPIC / MCP ============
 
 mcp==1.25.0
+rapidfuzz==3.14.5
 
 # ============ DATA & DATABASE ============
 
