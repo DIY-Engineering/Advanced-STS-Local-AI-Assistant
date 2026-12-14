@@ -79,8 +79,8 @@ FOLDER_STRUCTURE = [
     "Debug Logs",
     "Dependencies",
     "Graphics",
-    "MCP Server",
     "MCP Skills",
+    "MCP Server",
     os.path.join("MCP Server", "Graphics"),
     os.path.join("MCP Server", "Plugins"),
     "Profiles",
@@ -197,6 +197,8 @@ PIP_PACKAGES = [
     # Audio Processing
     "librosa==0.11.0",
     "silero-vad==6.2.0",
+    "pywebrtc-audio==0.2.0", 
+    "soxr==1.0.0",
     # Scientific Computing
     "numpy==2.3.4",
     "scipy==1.16.3",
@@ -208,6 +210,7 @@ PIP_PACKAGES = [
     "spacy==3.8.9",
     # MCP
     "mcp==1.25.0",
+    "rapidfuzz==3.14.5",
     # Data & Database
     "jsonlines==1.2.0",
     "jsonschema==4.25.1",
