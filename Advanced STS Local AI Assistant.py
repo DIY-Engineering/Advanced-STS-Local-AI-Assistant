@@ -37,6 +37,14 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QComboB
 from PyQt5.QtCore import Qt, pyqtSignal, QObject, QTimer, QThread
 from PyQt5.QtGui import QFont, QPalette, QColor, QPixmap, QPainter, QBrush, QTextCursor, QPen
 
+# === AEC libraries (optional — without them Real Talk works only with headphones) ===
+try:
+    from pywebrtc_audio import AudioProcessor as WebRTCAudioProcessor   # === WebRTC AEC3: pip install pywebrtc-audio ===
+    import soxr                                                           # === Streaming resampler 24 kHz -> 16 kHz: pip install soxr ===
+    AEC_LIBS_AVAILABLE = True
+except ImportError:
+    AEC_LIBS_AVAILABLE = False
+
 # === Fix encoding for console ===
 sys.stdout.reconfigure(encoding='utf-8')
 sys.stderr.reconfigure(encoding='utf-8')
@@ -114,6 +122,19 @@ VAD_THRESHOLD            = 0.2
 VAD_WINDOW_SIZE          = 512
 VAD_MIN_SPEECH_DURATION  = 1.0
 VAD_MIN_SILENCE_DURATION = 1.5
+
+# ====== AEC CONFIG (Acoustic Echo Cancellation — lets Real Talk work on speakers) ======
+AEC_ENABLED                = True    # === Master switch. Active only while Real Talk is On. Needs: pip install pywebrtc-audio soxr ===
+AEC_FRAME_SAMPLES          = 160     # === WebRTC works on 10 ms frames: 160 samples @ 16 kHz — do not change ===
+AEC_STREAM_DELAY_MS        = 0       # === Speaker->mic delay hint. 0 = AEC3 estimates it itself (measured on the dev setup: ~52 ms, the hint made no difference) ===
+AEC_REFERENCE_RATE         = 24000   # === Sample rate of the TTS audio written to the speakers (resampled to RATE for the AEC) ===
+AEC_REFERENCE_RING_SEC     = 4.0     # === Length of the reference timeline buffer ===
+AEC_REANCHOR_TOLERANCE_SEC = 0.20    # === If TTS playback falls behind real time by more than this (underrun), the reference is re-anchored on the mic clock ===
+AEC_STATS_FAR_MIN_RMS      = 50      # === A 10 ms frame counts as "TTS playing" in the echo-reduction log when the reference RMS (int16 units) is above this ===
+AEC_STATS_MIN_SEC          = 0.5     # === Minimum measured TTS time (reference playing) before the echo-reduction line is logged ===
+BARGE_IN_MIN_CHUNKS        = 3       # === Consecutive VAD chunks (32 ms each) above threshold needed to interrupt the TTS (1 = instant, the old behaviour) ===
+BARGE_IN_VAD_THRESHOLD     = 0.5     # === Barge-in needs VAD probability above max(VAD slider, this) WHILE the AEC is active (measured: voice detection 47.7% at 0.5 vs 52.8% at 0.2, so little is lost) ===
+MIC_BACKLOG_WARN_MS        = 150     # === Warn (max once per 5 s) when the capture loop is this far behind real time (GPU busy?) ===
 
 # ====== TTS PLAYBACK CONFIG ======
 TTS_STALL_TIMEOUT_SEC    = 10     # === Playback is aborted only if NO audio chunk was written for this long (no total time limit) ===
@@ -300,13 +321,15 @@ class SystemMonitorWorker(QObject):
                                 ['nvidia-smi', '-i', '0',
                                  '--query-gpu=utilization.gpu,memory.used,memory.total',
                                  '--format=csv,noheader,nounits'],
-                                timeout=1
+                                timeout=2
                             ).decode(errors="replace")
                             gpu_util, vram_percent, vram_total_mb = self._parse_nvidia_smi(output)
                             self._gpu_util     = gpu_util
                             self._vram_percent = vram_percent
                             self._vram_total   = vram_total_mb / 1024  # MB → GB
                             self._smi_warned   = False
+                        except subprocess.TimeoutExpired:
+                            pass   # === GPU busy (e.g. XTTS generating) — keep the cached values, try again on the next tick ===
                         except Exception as e:
                             # === Keep previous cached values, log only once per failure streak ===
                             if not self._smi_warned:
@@ -1036,6 +1059,272 @@ class RAGManager:
             logging.warning(f"Orphaned folder cleanup failed: {e}")
 
 
+# ===================================================================
+# === ECHO CANCELLER — WebRTC AEC3 (lets Real Talk work on speakers) ===
+# ===================================================================
+
+class EchoCanceller:
+    """
+    === EchoCanceller — removes the TTS echo from the microphone signal ===
+    === Reference = the exact audio written to the speakers, placed on the microphone's sample timeline ===
+    === Threads: process() runs on the capture thread and owns the WebRTC instance (it is NOT thread-safe) ===
+    ===          push_reference() runs on the TTS playback thread and only touches the reference ring + resampler ===
+    === Native objects (WebRTC instance, soxr stream) live only while the AEC is running — nothing is left alive at exit ===
+    === Fails safe: any problem disables the AEC for the session and the mic signal passes through unchanged ===
+    """
+
+    def __init__(self, clock=time.monotonic):
+        self._clock     = clock
+        self.available  = AEC_LIBS_AVAILABLE
+        self._failed    = False
+        self._warned    = False
+        self._lock      = threading.Lock()    # === Guards: reference ring, cursor, resampler, _proc_pos ===
+        self._ring_size = int(AEC_REFERENCE_RING_SEC * RATE)
+        self._resampler = None                # === Created when the AEC starts, released when it stops ===
+        self.reset()
+
+    # ===============
+    # === STATE ===
+    # ===============
+
+    def reset(self):
+        """Clear all timeline / AEC state — called whenever a capture loop starts."""
+        with self._lock:
+            self._ring       = np.zeros(self._ring_size, dtype=np.int16)
+            self._ref_cursor = None     # === Next free position (absolute mic sample index) on the reference timeline ===
+            self._proc_pos   = 0        # === Reference consumed / discarded up to this absolute position ===
+            self._resampler  = None
+        self._near_pos    = 0           # === Total mic samples seen so far (the absolute mic sample clock) ===
+        self._clk         = (self._clock(), 0)
+        self._ap          = None        # === WebRTC instance — created lazily on the capture thread ===
+        self._in_buf      = np.zeros(0, dtype=np.int16)
+        self._in_pos      = 0
+        self._out_buf     = np.zeros(0, dtype=np.int16)
+        self._active      = False
+        self._last_raw_db   = -100.0
+        self._last_clean_db = -100.0
+        self._playback_t0   = None      # === When the current TTS audio started reaching the AEC ===
+        self._last_push_t   = 0.0
+        self._reset_stats()
+
+    def stop(self):
+        """Capture loop ended — report pending statistics and release the native objects."""
+        self._flush_stats(force=True)
+        self._release()
+
+    def is_active(self):
+        return self._active and not self._failed
+
+    def _release(self):
+        self._active = False
+        self._ap     = None
+        with self._lock:
+            self._resampler = None
+
+    def _set_inactive(self):
+        if self._active:
+            self._flush_stats(force=True)
+            self._release()
+
+    def _start(self, start_pos):
+        """(Re)start echo cancellation on the capture thread: fresh WebRTC state, empty buffers."""
+        self._ap = WebRTCAudioProcessor(
+            sample_rate=RATE, num_channels=1,
+            echo_cancellation=True, noise_suppression=False, auto_gain_control=False,   # === NS/AGC off — they would alter what Whisper hears ===
+            stream_delay_ms=AEC_STREAM_DELAY_MS
+        )
+        with self._lock:
+            self._resampler = soxr.ResampleStream(AEC_REFERENCE_RATE, RATE, 1, dtype="int16")
+        self._in_buf  = np.zeros(0, dtype=np.int16)
+        self._in_pos  = start_pos
+        self._out_buf = np.zeros(AEC_FRAME_SAMPLES, dtype=np.int16)   # === 10 ms priming — output chunks are always complete ===
+        self._active  = True
+        self._reset_stats()
+        logging.info("✅ AEC Active — Echo Cancellation Enabled (WebRTC AEC3)")
+
+    # ==========================
+    # === CAPTURE THREAD API ===
+    # ==========================
+
+    @staticmethod
+    def _level_db(x):
+        return 10.0 * np.log10(np.mean(x.astype(np.float64) ** 2) / (32768.0 ** 2) + 1e-12)
+
+    def process(self, chunk, active):
+        """
+        chunk  : np.int16 mic samples — RAW, before the mic volume factor
+        active : True while echo cancellation should run (Real Talk On and AEC_ENABLED)
+        Returns an np.int16 array of the SAME length — cleaned when active, unchanged otherwise.
+        """
+        n     = len(chunk)
+        start = self._near_pos
+        self._near_pos += n
+        self._clk = (self._clock(), self._near_pos)    # === Anchor of the mic sample clock — used to place the TTS reference ===
+
+        if not active or self._failed:
+            self._set_inactive()
+            self._discard_reference(self._near_pos)
+            return chunk
+
+        if not self.available:
+            if not self._warned:
+                logging.warning("⚠️ AEC Unavailable — Run: pip install pywebrtc-audio soxr (Without It Real Talk Needs Headphones)")
+                self._warned = True
+            return chunk
+
+        try:
+            if not self._active:
+                self._start(start)
+
+            self._in_buf = np.concatenate((self._in_buf, chunk))
+            cleaned = []
+            while len(self._in_buf) >= AEC_FRAME_SAMPLES:
+                near  = np.ascontiguousarray(self._in_buf[:AEC_FRAME_SAMPLES])
+                far   = self._take_reference(self._in_pos, AEC_FRAME_SAMPLES)
+                clean = np.asarray(self._ap.process(near, far), dtype=np.int16)
+                self._update_stats(near, far, clean)
+                cleaned.append(clean)
+                self._in_buf  = self._in_buf[AEC_FRAME_SAMPLES:]
+                self._in_pos += AEC_FRAME_SAMPLES
+
+            if cleaned:
+                self._out_buf = np.concatenate([self._out_buf] + cleaned)
+            out           = self._out_buf[:n]
+            self._out_buf = self._out_buf[n:]
+
+            if len(out) < n:   # === Should never happen (priming guarantees enough samples) — keep the chunk size anyway ===
+                out = np.concatenate((out, np.zeros(n - len(out), dtype=np.int16)))
+
+            self._last_raw_db   = self._level_db(chunk)
+            self._last_clean_db = self._level_db(out)
+            self._flush_stats()
+            return out
+
+        except Exception as e:
+            self._failed = True
+            self._set_inactive()
+            logging.error(f"⚠️ AEC Error — Echo Cancellation Disabled For This Session: {e}")
+            logging.error(traceback.format_exc())
+            return chunk
+
+    def diag(self):
+        """One-line state summary — appended to the barge-in log so a false barge-in can be analysed."""
+        if not self.is_active():
+            return "AEC off"
+        playing = self._playback_t0 is not None and (self._clock() - self._last_push_t) < 0.6
+        tts     = f"TTS audio for {self._clock() - self._playback_t0:.1f}s" if playing else "no TTS audio reaching the AEC"
+        return f"AEC on, {tts}, mic {self._last_raw_db:.1f} → {self._last_clean_db:.1f} dBFS"
+
+    # =======================
+    # === TTS THREAD API ===
+    # =======================
+
+    def push_reference(self, pcm):
+        """Called by the TTS playback thread right before a chunk (np.int16 @ AEC_REFERENCE_RATE) is written to the speakers."""
+        self._dbg_pushes += 1
+        if not (self._active and self.available) or self._failed:
+            self._dbg_skipped += 1
+            return
+        try:
+            with self._lock:
+                if self._resampler is None:
+                    self._dbg_skipped += 1
+                    return
+                now = self._clock()
+                if now - self._last_push_t > 0.6:
+                    self._playback_t0 = now              # === New TTS audio after silence ===
+                self._last_push_t = now
+                t, n    = self._clk
+                now_idx = n + int((now - t) * RATE)      # === Estimated mic sample index "right now" ===
+                tol     = int(AEC_REANCHOR_TOLERANCE_SEC * RATE)
+                if self._ref_cursor is None or self._ref_cursor < now_idx - tol:
+                    # === New utterance or playback underrun — anchor on the mic clock, drop old resampler state ===
+                    self._ref_cursor = now_idx
+                    self._resampler.clear()
+                    self._dbg_anchors += 1
+                ref = self._resampler.resample_chunk(np.ascontiguousarray(pcm, dtype=np.int16))
+                self._write_ring(self._ref_cursor, ref)
+                self._ref_cursor += len(ref)
+        except Exception as e:
+            self._failed = True
+            logging.error(f"⚠️ AEC Reference Error — Echo Cancellation Disabled For This Session: {e}")
+
+    # ==========================
+    # === REFERENCE TIMELINE ===
+    # ==========================
+
+    def _write_ring(self, pos, x):
+        """Write samples at absolute position `pos` (caller holds the lock). Anything outside the ring window is dropped."""
+        start = max(pos, self._proc_pos)
+        end   = min(pos + len(x), self._proc_pos + self._ring_size)
+        if end <= start:
+            self._dbg_dropped += len(x)
+            return
+        self._dbg_dropped += len(x) - (end - start)
+        self._ring[np.arange(start, end) % self._ring_size] = x[start - pos:end - pos]
+
+    def _take_reference(self, pos, n):
+        """Read n reference samples at absolute position `pos` (zeros where no TTS audio was written) and consume them."""
+        with self._lock:
+            idx = np.arange(pos, pos + n) % self._ring_size
+            far = self._ring[idx].copy()
+            self._ring[idx] = 0
+            self._proc_pos  = pos + n
+        return far
+
+    def _discard_reference(self, pos):
+        """Drop reference audio up to `pos` (used while the AEC is bypassed)."""
+        with self._lock:
+            if pos > self._proc_pos:
+                span = min(pos - self._proc_pos, self._ring_size)
+                self._ring[np.arange(pos - span, pos) % self._ring_size] = 0
+                self._proc_pos = pos
+
+    # ==================
+    # === STATISTICS ===
+    # ==================
+
+    def _reset_stats(self):
+        self._st_near      = 0.0
+        self._st_out       = 0.0
+        self._st_samples   = 0
+        self._st_last_far  = 0.0
+        self._dbg_pushes   = 0
+        self._dbg_skipped  = 0
+        self._dbg_dropped  = 0
+        self._dbg_anchors  = 0
+
+    def _update_stats(self, near, far, clean):
+        """Accumulate mic energy before/after the AEC over the frames where the TTS reference is playing."""
+        if np.sqrt(np.mean(far.astype(np.float32) ** 2)) >= AEC_STATS_FAR_MIN_RMS:
+            self._st_near    += float(np.sum(near.astype(np.float64) ** 2))
+            self._st_out     += float(np.sum(clean.astype(np.float64) ** 2))
+            self._st_samples += len(near)
+            self._st_last_far = self._clock()
+
+    def _flush_stats(self, force=False):
+        """Log the result of the last TTS utterance (after 0.6 s without reference audio)."""
+        if self._st_samples == 0 and self._dbg_pushes == 0:
+            return
+        if not force and self._clock() - max(self._st_last_far, self._last_push_t) < 0.6:
+            return
+        if self._st_samples >= AEC_STATS_MIN_SEC * RATE:
+            full_scale = 32768.0 ** 2
+            near_db = 10.0 * np.log10(self._st_near / self._st_samples / full_scale + 1e-12)
+            out_db  = 10.0 * np.log10(self._st_out  / self._st_samples / full_scale + 1e-12)
+            logging.info(
+                f"🔇 AEC: Echo Reduced By {near_db - out_db:.1f} dB During TTS "
+                f"(Mic {near_db:.1f} → {out_db:.1f} dBFS, {self._st_samples / RATE:.1f}s)"
+            )
+        # === Reference diagnostics — shows whether the TTS audio really reached the AEC ===
+        logging.info(
+            f"🔈 AEC Reference: {self._dbg_pushes} Chunks Pushed ({self._dbg_skipped} Skipped, "
+            f"{self._dbg_dropped} Samples Dropped, {self._dbg_anchors} Anchors), "
+            f"{self._st_samples / RATE:.2f}s Of Non-Silent Reference Reached The AEC"
+        )
+        self._reset_stats()
+
+
 class AudioProcessor:
     """
     === AudioProcessor — VAD + PyAudio Input + Faster-Whisper STT ===
@@ -1082,6 +1371,9 @@ class AudioProcessor:
         self.current_whisper_model   = None
         self.current_whisper_device  = None
         self.whisper_compute_type    = None
+
+        # === Echo cancellation (Real Talk on speakers) ===
+        self.echo_canceller     = EchoCanceller()
 
         # === Threading ===
         self.stop_event         = threading.Event()
@@ -1147,6 +1439,7 @@ class AudioProcessor:
 
     def cleanup(self):
         """Release PyAudio stream and instance."""
+        self.echo_canceller.stop()
         with contextlib.suppress(Exception):
             if self.audio_stream and self.audio_stream.is_active():
                 self.audio_stream.stop_stream()
@@ -1209,11 +1502,14 @@ class AudioProcessor:
                 frames_per_buffer=CHUNK
             )
             logging.info("✅ Recording Started")
+            self.echo_canceller.reset()
 
             frames                 = []
             recording_active       = False
             speech_detected_frames = 0
             silence_detected_frames = 0
+            barge_in_hits          = 0
+            last_backlog_warn      = 0.0
 
             if self.vad_model is None:
                 self.init_silero_vad()
@@ -1244,6 +1540,18 @@ class AudioProcessor:
                         dtype=np.int16
                     )
 
+                    # === Diagnostics: samples already waiting in the input buffer = how far behind real time this loop is ===
+                    try:
+                        backlog = self.audio_stream.get_read_available()
+                    except Exception:
+                        backlog = 0
+                    if backlog * 1000 > MIC_BACKLOG_WARN_MS * RATE and time.monotonic() - last_backlog_warn > 5.0:
+                        logging.warning(f"⚠️ Mic Backlog: Capture Loop Is {backlog * 1000 // RATE} ms Behind Real Time (GPU Busy?)")
+                        last_backlog_warn = time.monotonic()
+
+                    # === Echo cancellation on the RAW mic signal (before mic volume) — only in Real Talk mode ===
+                    audio_data = self.echo_canceller.process(audio_data, AEC_ENABLED and self.is_real_talk())
+
                     # === Apply mic volume ===
                     mic_volume_factor = cfg["mic_volume"] / 100.0
                     audio_data  = (audio_data * mic_volume_factor).astype(np.int16)
@@ -1267,16 +1575,24 @@ class AudioProcessor:
                         else:
                             speech_prob = 0.0
 
-                        # === BARGE-IN (Real Talk mode) ===
-                        if speech_prob > cfg["vad_threshold"]:
-                            if self.is_real_talk() and self.is_tts_active():
-                                logging.info("✅ REAL TALK: Barge-in Detected! Stopping TTS...")
+                        # === BARGE-IN (Real Talk mode) — needs BARGE_IN_MIN_CHUNKS consecutive speech chunks ===
+                        # === While the AEC is active the barge-in needs a higher VAD probability than normal speech (residual echo) ===
+                        barge_in_threshold = max(cfg["vad_threshold"], BARGE_IN_VAD_THRESHOLD) if self.echo_canceller.is_active() else cfg["vad_threshold"]
+                        if speech_prob > barge_in_threshold and self.is_real_talk() and self.is_tts_active():
+                            barge_in_hits += 1
+                            if barge_in_hits >= BARGE_IN_MIN_CHUNKS:
+                                logging.info(f"✅ REAL TALK: Barge-in Detected! Stopping TTS... (VAD {speech_prob:.2f}, {self.echo_canceller.diag()})")
                                 self.stop_tts()
                                 time.sleep(0.05)
-                                frames                  = []
+                                # === Keep the chunks that triggered the barge-in (already recorded below) so the sentence start is not cut ===
+                                kept                    = barge_in_hits - 1
+                                frames                  = frames[-kept:] if kept > 0 else []
                                 recording_active        = True
-                                speech_detected_frames  = 0
+                                speech_detected_frames  = kept
                                 silence_detected_frames = 0
+                                barge_in_hits           = 0
+                        else:
+                            barge_in_hits = 0
 
                         if speech_prob > cfg["vad_threshold"]:
                             if not recording_active:
@@ -1474,6 +1790,9 @@ class TTSEngine:
         # === PyAudio stream reference (for stop_playback) ===
         self.current_tts_stream = None
 
+        # === Optional callable(np.int16 chunk @ 24 kHz) — receives every chunk right before it is written to the speakers (AEC reference) ===
+        self.on_playback_chunk  = None
+
     # ==================
     # === PUBLIC API ===
     # ==================
@@ -1666,6 +1985,13 @@ class TTSEngine:
                                 rms         = np.sqrt(np.mean(audio_float ** 2))
                                 level       = min(int(rms * 100), 14)
                                 self.vu_output_signal.emit(level)
+
+                                # === AEC reference — the exact audio about to be written to the speakers ===
+                                if self.on_playback_chunk is not None:
+                                    try:
+                                        self.on_playback_chunk(chunk)
+                                    except Exception:
+                                        pass
 
                                 with self.tts_lock:
                                     if stream.is_stopped(): stream.start_stream()
@@ -2087,7 +2413,7 @@ class LLMClient:
             init_result = self.mcp_request_with_retry("initialize", {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "clientInfo": {"name": "Advanced-STS-Local-AI-Assistant", "version": "0.1.13 Beta"}
+                "clientInfo": {"name": "Advanced-STS-Local-AI-Assistant", "version": "0.1.14 Beta"}
             })
 
             if not init_result:
@@ -2456,7 +2782,7 @@ class AIAssistantGUI(QMainWindow):
         super().__init__()
         
         # ====== INITIALIZE GUI ======
-        self.setWindowTitle("= Advanced STS Local AI Assistant 0.1.13 Beta =")
+        self.setWindowTitle("= Advanced STS Local AI Assistant 0.1.14 Beta =")
         self.setGeometry(0, 0, 1326, 663)
         self.setFixedSize(1326, 663)
         
@@ -2574,6 +2900,8 @@ class AIAssistantGUI(QMainWindow):
             show_error_signal  = self.show_warning_signal,
             config_getter      = self._get_audio_config
         )
+        # === AEC reference: every TTS chunk also goes to the echo canceller just before it is played ===
+        self.tts.on_playback_chunk = self.audio.echo_canceller.push_reference
         self.audio.init_silero_vad()
         self.create_gui()
         self.setup_debug_logging()
@@ -3502,8 +3830,8 @@ class AIAssistantGUI(QMainWindow):
         radio_mcp_no.setChecked(True)
         self.mcp_group.addButton(radio_mcp_no, 1)
         
-        real_talk_label = QLabel("Real Talk 🎧", system_frame)
-        real_talk_label.setGeometry(230, 128, 80, 20)
+        real_talk_label = QLabel("Real Talk", system_frame)
+        real_talk_label.setGeometry(238, 128, 80, 20)
         real_talk_label.setStyleSheet("color: #FFFFFF; border: none; font-weight: bold; font-size: 9pt;")
         
         self.real_talk_group = QButtonGroup(system_frame)
@@ -4332,7 +4660,7 @@ class AIAssistantGUI(QMainWindow):
         dialog.move(x, y)
 
         # === Version ===
-        version_label = QLabel("Version: 0.1.13 Beta", dialog)
+        version_label = QLabel("Version: 0.1.14 Beta", dialog)
         version_label.setGeometry(140, 2, 200, 20)
         version_label.setStyleSheet("color: #FFFF96; font-weight: bold; font-size: 10pt;")
 
