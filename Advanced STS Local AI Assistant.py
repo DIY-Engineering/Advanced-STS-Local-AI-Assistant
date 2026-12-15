@@ -1682,7 +1682,7 @@ class AudioProcessor:
                     return None
 
                 # === Compute type ===
-                compute_type = "int8" if device == "cpu" else "int8" # === Set int8/float16 depending on your GPU (int8 for GTX or float16 for RTX Serries) ===
+                compute_type = "int8" if device == "cpu" else "float16" # === Set int8/float16 depending on your GPU (int8 for GTX or float16 for RTX Serries) ===
 
                 logging.info(f"⏳ Loading Faster-Whisper: {model_name} From {model_path}")
                 logging.info(f"✅ Device: {device} → Compute: {compute_type}")
@@ -2820,7 +2820,7 @@ class AIAssistantGUI(QMainWindow):
         self.whisper_language = "en" 
         self.whisper_device = "cuda" if torch.cuda.is_available() else "cpu"  
         self.whisper_model = "small"
-        self.whisper_compute_type = "int8"  # === Set int8/float16 depending on your GPU (int8 for GTX or float16 for RTX Serries) ===
+        self.whisper_compute_type = "float16"  # === Set int8/float16 depending on your GPU (int8 for GTX or float16 for RTX Serries) ===
         self.chat_text = None
         self.debug_text = None
         self.vu_level_input = 0
