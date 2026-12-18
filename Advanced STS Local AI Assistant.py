@@ -2820,7 +2820,7 @@ class AIAssistantGUI(QMainWindow):
         self.whisper_language = "en" 
         self.whisper_device = "cuda" if torch.cuda.is_available() else "cpu"  
         self.whisper_model = "small"
-        self.whisper_compute_type = "float16"  # === Set int8/float16 depending on your GPU (int8 for GTX or float16 for RTX Serries) ===
+        self.whisper_compute_type = "int8"  # === Set int8/float16 depending on your GPU (int8 for GTX or float16 for RTX Serries) ===
         self.chat_text = None
         self.debug_text = None
         self.vu_level_input = 0
@@ -5044,8 +5044,8 @@ class AIAssistantGUI(QMainWindow):
         self.volume_slider.setValue(50)
         self.mic_volume = 50
         self.mic_volume_slider.setValue(50)
-        self.coqui_temperature = 0.7
-        self.coqui_temperature_slider.setValue(70)
+        self.coqui_temperature = 0.95
+        self.coqui_temperature_slider.setValue(95)
         self.coqui_top_p = 0.95
         self.coqui_top_p_slider.setValue(95)
         self.coqui_top_k = 50
@@ -5056,15 +5056,17 @@ class AIAssistantGUI(QMainWindow):
         self.coqui_stream_chunk_size_slider.setValue(200)
         self.vad_threshold = 0.2
         self.threshold_slider.setValue(20)
-        self.vad_min_speech_duration = 1.0
-        self.min_speech_slider.setValue(10)
-        self.vad_min_silence_duration = 1.5
-        self.min_silence_slider.setValue(15)
+        self.vad_min_speech_duration = 0.5
+        self.min_speech_slider.setValue(5)
+        self.vad_min_silence_duration = 0.5
+        self.min_silence_slider.setValue(5)
         self.vad_device = "cuda" if torch.cuda.is_available() else "cpu"
         self.vad_device_group.button(0 if self.vad_device == "cuda" else 1).setChecked(True)
         
-        self.whisper_language = "auto"
-        self.whisper_lang_group.button(0).setChecked(True)
+        self.whisper_language = "en"
+        self.whisper_lang_group.button(1).setChecked(True)
+        self.whisper_model = "small"
+        self.whisper_model_group.button(2).setChecked(True)
         
         self.whisper_device = "cuda" if torch.cuda.is_available() else "cpu"
         self.whisper_device_group.button(0 if self.whisper_device == "cuda" else 1).setChecked(True)
@@ -5084,17 +5086,14 @@ class AIAssistantGUI(QMainWindow):
         self.wake_word_enabled = True
         self.wake_word_group.button(0).setChecked(True)
 
-        self.use_mcp_server = False
-        self.mcp_group.button(1).setChecked(True)
+        self.use_mcp_server = True
+        self.mcp_group.button(0).setChecked(True)
 
         self.real_talk_enabled = False
-        self.real_talk_group.button(1).setChecked(True)
+        self.real_talk_group.button(1).setChecked(False)
 
         self.rag_memory_enabled = True
         self.rag_group.button(0).setChecked(True)
-
-        self.whisper_model = "medium"
-        self.whisper_model_group.button(3).setChecked(True)
 
         self.lm_server = "http://127.0.0.1:1234"
         self.lm_server_entry.setText("http://127.0.0.1:1234")
