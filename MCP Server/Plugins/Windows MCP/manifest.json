@@ -1,0 +1,8 @@
+{
+  "name": "windows_mcp",
+  "display_name": "Windows MCP",
+  "version": "0.1.1 Beta",
+  "description": "Windows system info, volume, app/folder/media launchers, file tools and process tools.",
+  "author": "Nechifor Marian",
+  "enabled": true
+}

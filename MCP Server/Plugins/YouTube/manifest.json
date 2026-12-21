@@ -1,0 +1,8 @@
+{
+  "name": "youtube",
+  "display_name": "YouTube",
+  "version": "0.1.1 Beta",
+  "description": "YouTube search, play in the browser and background download (yt-dlp + ffmpeg).",
+  "author": "Nechifor Marian",
+  "enabled": true
+}

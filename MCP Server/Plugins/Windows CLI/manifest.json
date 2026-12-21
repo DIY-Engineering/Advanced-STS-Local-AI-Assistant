@@ -1,0 +1,8 @@
+{
+  "name": "windows_cli",
+  "display_name": "Windows CLI",
+  "version": "0.1.1 Beta",
+  "description": "Windows command line (windows_cli) with Restricted/Full Access modes and an editable blacklist.",
+  "author": "Nechifor Marian",
+  "enabled": true
+}
