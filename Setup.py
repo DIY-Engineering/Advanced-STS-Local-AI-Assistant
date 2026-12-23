@@ -179,6 +179,7 @@ PIP_PACKAGES = [
     "pydub==0.25.1",
     "soundfile==0.13.1",
     "audioread==3.1.0",
+    "ffmpeg==1.4",
     # Tavily APIs
     "tavily==1.1.0",
     # Faster Whisper
@@ -197,8 +198,11 @@ PIP_PACKAGES = [
     # Audio Processing
     "librosa==0.11.0",
     "silero-vad==6.2.0",
-    "pywebrtc-audio==0.2.0", 
+    "pywebrtc-audio==0.2.0",
     "soxr==1.0.0",
+    "onnxruntime==1.23.2",
+    "torchcodec==0.11.1",
+    "torchvideo==0.0.0",
     # Scientific Computing
     "numpy==2.3.4",
     "scipy==1.16.3",
@@ -217,11 +221,13 @@ PIP_PACKAGES = [
     "orjson==3.11.5",
     "chromadb==1.3.7",
     "python-multipart==0.0.21",
-    # Configuration
+    # Configuration & Security
     "python-dotenv==1.2.1",
     "PyYAML==6.0.3",
     "pydantic==2.12.4",
     "pydantic-settings==2.12.0",
+    "cryptography==46.0.3",
+    "PyJWT==2.10.1",
     # CLI & Terminal
     "click==8.3.0",
     "rich==14.2.0",
@@ -231,9 +237,12 @@ PIP_PACKAGES = [
     "websockets==15.0.1",
     # Monitoring
     "tensorboard==2.20.0",
-    # Media
+    # Media & Graphics
     "pillow==12.0.0",
     "matplotlib==3.10.7",
+    "qrcode==8.2",
+    "html2image==2.0.7",
+    "svgwrite==1.4.3",
     "yt-dlp[default]>=2025.12.8",
     "deno==2.9.8",
     # Text Processing
@@ -253,6 +262,7 @@ PIP_PACKAGES = [
     "pywin32==311",
     # Build & Packaging
     "pyinstaller==6.18.0",
+    "Cython==3.2.0",
 ]
 
 # ============================================================
