@@ -13,7 +13,7 @@
   "vad_threshold": "0.2",
   "vad_min_speech_duration": "1.0",
   "vad_min_silence_duration": "1.5",
-  "vad_device": "cuda",
+  "vad_device": "cpu",
   "whisper_language": "en",
   "whisper_device": "cuda",
   "coqui_device": "cuda",
