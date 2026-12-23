@@ -118,18 +118,18 @@ CHUNK                    = 512
 FORMAT                   = pyaudio.paInt16
 CHANNELS                 = 1
 RATE                     = 16000
-VAD_THRESHOLD            = 0.2
+VAD_THRESHOLD            = 0.5
 VAD_WINDOW_SIZE          = 512
-VAD_MIN_SPEECH_DURATION  = 1.0
-VAD_MIN_SILENCE_DURATION = 1.5
+VAD_MIN_SPEECH_DURATION  = 0.5
+VAD_MIN_SILENCE_DURATION = 0.5
 
 # ====== AEC CONFIG (Acoustic Echo Cancellation — lets Real Talk work on speakers) ======
 AEC_ENABLED                = True    # === Master switch. Active only while Real Talk is On. Needs: pip install pywebrtc-audio soxr ===
 AEC_FRAME_SAMPLES          = 160     # === WebRTC works on 10 ms frames: 160 samples @ 16 kHz — do not change ===
-AEC_STREAM_DELAY_MS        = 0       # === Speaker->mic delay hint. 0 = AEC3 estimates it itself (measured on the dev setup: ~52 ms, the hint made no difference) ===
+AEC_STREAM_DELAY_MS        = 0       # === Speaker->mic delay hint. 0 = AEC3 estimates it itself; set_output_latency() may raise this at runtime ===
 AEC_REFERENCE_RATE         = 24000   # === Sample rate of the TTS audio written to the speakers (resampled to RATE for the AEC) ===
-AEC_REFERENCE_RING_SEC     = 4.0     # === Length of the reference timeline buffer ===
-AEC_REANCHOR_TOLERANCE_SEC = 0.20    # === If TTS playback falls behind real time by more than this (underrun), the reference is re-anchored on the mic clock ===
+AEC_REFERENCE_RING_SEC     = 8.0     # === Length of the reference timeline buffer (headroom for capture stalls + driver buffering) ===
+AEC_REANCHOR_TOLERANCE_SEC = 0.05    # === If TTS playback falls behind the mic clock by more than this (underrun), the reference is re-anchored (0.20 lost up to 9 s of reference in lag tests) ===
 AEC_STATS_FAR_MIN_RMS      = 50      # === A 10 ms frame counts as "TTS playing" in the echo-reduction log when the reference RMS (int16 units) is above this ===
 AEC_STATS_MIN_SEC          = 0.5     # === Minimum measured TTS time (reference playing) before the echo-reduction line is logged ===
 BARGE_IN_MIN_CHUNKS        = 3       # === Consecutive VAD chunks (32 ms each) above threshold needed to interrupt the TTS (1 = instant, the old behaviour) ===
@@ -433,9 +433,9 @@ class TextHandler(logging.Handler):
 
 class ProfileManager:
     """
-    === ProfileManager — Profile JSON I/O and path management ===
-    === Pure file I/O — no GUI widgets, no dialogs ===
-    === GUI dialogs (QMessageBox/QFileDialog) and widget reads stay in AIAssistantGUI ===
+    ProfileManager — Profile JSON I/O and path management
+    Pure file I/O — no GUI widgets, no dialogs
+    GUI dialogs (QMessageBox/QFileDialog) and widget reads stay in AIAssistantGUI
     """
 
     RESERVED_PROFILE_NAMES = {"Jarvis"}
@@ -588,9 +588,9 @@ class ProfileManager:
 
 class RAGManager:
     """
-    === RAGManager — ChromaDB + MiniLM-L6-v2 Semantic Memory ===
-    === Handles: indexing, semantic search, recent conversation context ===
-    === Decoupled from GUI via callbacks and config_getter ===
+    RAGManager — ChromaDB + MiniLM-L6-v2 Semantic Memory
+    Handles: indexing, semantic search, recent conversation context
+    Decoupled from GUI via callbacks and config_getter
     """
 
     def __init__(self, show_warning_signal, get_chat_history, config_getter):
@@ -1065,12 +1065,15 @@ class RAGManager:
 
 class EchoCanceller:
     """
-    === EchoCanceller — removes the TTS echo from the microphone signal ===
-    === Reference = the exact audio written to the speakers, placed on the microphone's sample timeline ===
-    === Threads: process() runs on the capture thread and owns the WebRTC instance (it is NOT thread-safe) ===
-    ===          push_reference() runs on the TTS playback thread and only touches the reference ring + resampler ===
-    === Native objects (WebRTC instance, soxr stream) live only while the AEC is running — nothing is left alive at exit ===
-    === Fails safe: any problem disables the AEC for the session and the mic signal passes through unchanged ===
+    EchoCanceller — removes the TTS echo from the microphone signal
+    Reference = the exact audio written to the speakers, placed on the microphone's sample timeline
+    Threads: process() runs on the capture thread and owns the WebRTC instance (it is NOT thread-safe)
+             push_reference() runs on the TTS playback thread and only touches the reference ring + resampler
+    Timeline: after the first anchor of an utterance the reference cursor free-runs by resampled length
+             (not re-extrapolated from wall clock every chunk). No lead limit: audio is never thrown away,
+             the ring is sized for several seconds of driver buffering / capture stalls.
+    Native objects (WebRTC instance, soxr stream) live only while the AEC is running — nothing is left alive at exit
+    Fails safe: any problem disables the AEC for the session and the mic signal passes through unchanged
     """
 
     def __init__(self, clock=time.monotonic):
@@ -1081,6 +1084,8 @@ class EchoCanceller:
         self._lock      = threading.Lock()    # === Guards: reference ring, cursor, resampler, _proc_pos ===
         self._ring_size = int(AEC_REFERENCE_RING_SEC * RATE)
         self._resampler = None                # === Created when the AEC starts, released when it stops ===
+        self._out_latency_ms = 0              # === Optional hint from the playback stream (set_output_latency) ===
+        self._in_latency_ms  = 0
         self.reset()
 
     # ===============
@@ -1095,7 +1100,7 @@ class EchoCanceller:
             self._proc_pos   = 0        # === Reference consumed / discarded up to this absolute position ===
             self._resampler  = None
         self._near_pos    = 0           # === Total mic samples seen so far (the absolute mic sample clock) ===
-        self._clk         = (self._clock(), 0)
+        self._clk         = (self._clock(), 0)     # === (wall_time, mic samples seen so far) ===
         self._ap          = None        # === WebRTC instance — created lazily on the capture thread ===
         self._in_buf      = np.zeros(0, dtype=np.int16)
         self._in_pos      = 0
@@ -1115,6 +1120,20 @@ class EchoCanceller:
     def is_active(self):
         return self._active and not self._failed
 
+    def set_output_latency(self, latency_sec):
+        """Optional: playback stream latency in seconds (from PyAudio) — improves the delay hint."""
+        try:
+            self._out_latency_ms = max(0, int(float(latency_sec) * 1000.0))
+        except Exception:
+            pass
+
+    def set_input_latency(self, latency_sec):
+        """Optional: capture stream latency in seconds (from PyAudio)."""
+        try:
+            self._in_latency_ms = max(0, int(float(latency_sec) * 1000.0))
+        except Exception:
+            pass
+
     def _release(self):
         self._active = False
         self._ap     = None
@@ -1126,15 +1145,28 @@ class EchoCanceller:
             self._flush_stats(force=True)
             self._release()
 
+    def _delay_hint_ms(self):
+        """Combined I/O latency hint for AEC3; falls back to AEC_STREAM_DELAY_MS when unknown."""
+        total = self._out_latency_ms + self._in_latency_ms
+        if total > 0:
+            return total
+        return AEC_STREAM_DELAY_MS
+
     def _start(self, start_pos):
         """(Re)start echo cancellation on the capture thread: fresh WebRTC state, empty buffers."""
         self._ap = WebRTCAudioProcessor(
             sample_rate=RATE, num_channels=1,
             echo_cancellation=True, noise_suppression=False, auto_gain_control=False,   # === NS/AGC off — they would alter what Whisper hears ===
-            stream_delay_ms=AEC_STREAM_DELAY_MS
+            stream_delay_ms=self._delay_hint_ms()
         )
         with self._lock:
-            self._resampler = soxr.ResampleStream(AEC_REFERENCE_RATE, RATE, 1, dtype="int16")
+            # === QQ = lowest latency streaming resampler; fall back if this soxr build has no quality arg ===
+            try:
+                self._resampler = soxr.ResampleStream(
+                    AEC_REFERENCE_RATE, RATE, 1, dtype="int16", quality="QQ"
+                )
+            except TypeError:
+                self._resampler = soxr.ResampleStream(AEC_REFERENCE_RATE, RATE, 1, dtype="int16")
         self._in_buf  = np.zeros(0, dtype=np.int16)
         self._in_pos  = start_pos
         self._out_buf = np.zeros(AEC_FRAME_SAMPLES, dtype=np.int16)   # === 10 ms priming — output chunks are always complete ===
@@ -1159,14 +1191,15 @@ class EchoCanceller:
         n     = len(chunk)
         start = self._near_pos
         self._near_pos += n
-        self._clk = (self._clock(), self._near_pos)    # === Anchor of the mic sample clock — used to place the TTS reference ===
 
         if not active or self._failed:
+            self._clk = (self._clock(), self._near_pos)
             self._set_inactive()
             self._discard_reference(self._near_pos)
             return chunk
 
         if not self.available:
+            self._clk = (self._clock(), self._near_pos)
             if not self._warned:
                 logging.warning("⚠️ AEC Unavailable — Run: pip install pywebrtc-audio soxr (Without It Real Talk Needs Headphones)")
                 self._warned = True
@@ -1177,6 +1210,7 @@ class EchoCanceller:
                 self._start(start)
 
             self._in_buf = np.concatenate((self._in_buf, chunk))
+
             cleaned = []
             while len(self._in_buf) >= AEC_FRAME_SAMPLES:
                 near  = np.ascontiguousarray(self._in_buf[:AEC_FRAME_SAMPLES])
@@ -1186,6 +1220,9 @@ class EchoCanceller:
                 cleaned.append(clean)
                 self._in_buf  = self._in_buf[AEC_FRAME_SAMPLES:]
                 self._in_pos += AEC_FRAME_SAMPLES
+
+            # === Publish the mic clock AFTER processing, so push_reference sees a coherent position ===
+            self._clk = (self._clock(), self._near_pos)
 
             if cleaned:
                 self._out_buf = np.concatenate([self._out_buf] + cleaned)
@@ -1219,6 +1256,27 @@ class EchoCanceller:
     # === TTS THREAD API ===
     # =======================
 
+    def _mic_produced(self, now):
+        """
+        Best estimate of how far the mic sample clock has advanced "right now".
+        Extrapolation from the wall clock is capped at 50 ms — beyond that the capture loop is behind, not ahead.
+        """
+        t, near = self._clk
+        return near + int(max(0.0, min(now - t, 0.05)) * RATE)
+
+    def _align_cursor(self, produced):
+        """
+        New utterance or playback underrun -> anchor the reference on the mic clock (caller holds the lock).
+        Also re-anchor if the cursor fell behind what the AEC has already consumed: audio written there is lost.
+        Otherwise the cursor keeps running: audio is never clamped or thrown away.
+        """
+        tol = int(AEC_REANCHOR_TOLERANCE_SEC * RATE)
+        if self._ref_cursor is None or self._ref_cursor < produced - tol or self._ref_cursor < self._proc_pos:
+            self._ref_cursor = produced
+            if self._resampler is not None:
+                self._resampler.clear()
+            self._dbg_anchors += 1
+
     def push_reference(self, pcm):
         """Called by the TTS playback thread right before a chunk (np.int16 @ AEC_REFERENCE_RATE) is written to the speakers."""
         self._dbg_pushes += 1
@@ -1233,16 +1291,18 @@ class EchoCanceller:
                 now = self._clock()
                 if now - self._last_push_t > 0.6:
                     self._playback_t0 = now              # === New TTS audio after silence ===
+                    # === Force a fresh anchor at the start of each utterance ===
+                    self._ref_cursor = None
                 self._last_push_t = now
-                t, n    = self._clk
-                now_idx = n + int((now - t) * RATE)      # === Estimated mic sample index "right now" ===
-                tol     = int(AEC_REANCHOR_TOLERANCE_SEC * RATE)
-                if self._ref_cursor is None or self._ref_cursor < now_idx - tol:
-                    # === New utterance or playback underrun — anchor on the mic clock, drop old resampler state ===
-                    self._ref_cursor = now_idx
-                    self._resampler.clear()
-                    self._dbg_anchors += 1
+
+                produced = self._mic_produced(now)
+                self._align_cursor(produced)
+
                 ref = self._resampler.resample_chunk(np.ascontiguousarray(pcm, dtype=np.int16))
+                ref = np.asarray(ref, dtype=np.int16).reshape(-1)
+                if len(ref) == 0:
+                    return
+
                 self._write_ring(self._ref_cursor, ref)
                 self._ref_cursor += len(ref)
         except Exception as e:
@@ -1327,9 +1387,9 @@ class EchoCanceller:
 
 class AudioProcessor:
     """
-    === AudioProcessor — VAD + PyAudio Input + Faster-Whisper STT ===
-    === Handles microphone capture, speech detection and transcription ===
-    === Decoupled from GUI via callbacks and config_getter ===
+    AudioProcessor — VAD + PyAudio Input + Faster-Whisper STT
+    Handles microphone capture, speech detection and transcription
+    Decoupled from GUI via callbacks and config_getter
     """
 
     def __init__(self,
@@ -1466,17 +1526,17 @@ class AudioProcessor:
     # ==================
 
     def init_silero_vad(self):
-        """Load Silero VAD model from local path."""
-        cfg = self.get_config()
+        """Load Silero VAD model from local path — always on CPU (keeps the capture loop real-time)."""
         logging.info("✅ Loading Silero VAD Model")
         try:
             vad_model_path = os.path.join(BASE_DIR, "Silero VAD", "Models", "silero_vad.jit")
             if not os.path.exists(vad_model_path):
                 raise FileNotFoundError(f"Silero VAD model not found at {vad_model_path}")
 
-            self.vad_model = torch.jit.load(vad_model_path, map_location=cfg["vad_device"])
+            # === CPU only: VAD is tiny; GPU would contend with XTTS/Whisper and stall capture (bad for AEC) ===
+            self.vad_model = torch.jit.load(vad_model_path, map_location="cpu")
             self.vad_model.eval()
-            logging.info(f"✅ Silero VAD Loaded On {cfg['vad_device']}")
+            logging.info("✅ Silero VAD Loaded On cpu")
 
         except Exception as e:
             logging.error(f"Silero VAD Error: {str(e)}")
@@ -1501,6 +1561,10 @@ class AudioProcessor:
                 input_device_index=device_index,
                 frames_per_buffer=CHUNK
             )
+            try:
+                self.echo_canceller.set_input_latency(self.audio_stream.get_input_latency())
+            except Exception:
+                pass
             logging.info("✅ Recording Started")
             self.echo_canceller.reset()
 
@@ -1562,14 +1626,14 @@ class AudioProcessor:
                     level = min(int(rms * 100), 14)
                     self.vu_input_signal.emit(level)
 
-                    # === VAD analysis ===
+                    # === VAD analysis (always CPU — model is loaded on CPU only) ===
                     vad_buffer = audio_float
                     if len(vad_buffer) >= VAD_WINDOW_SIZE:
                         audio_chunk = vad_buffer[:VAD_WINDOW_SIZE]
                         if len(audio_chunk) == VAD_WINDOW_SIZE and self.vad_model:
                             audio_tensor = torch.tensor(
                                 audio_chunk, dtype=torch.float32
-                            ).unsqueeze(0).to(cfg["vad_device"])
+                            ).unsqueeze(0)  # === CPU tensor; model is on CPU ===
                             with torch.no_grad():
                                 speech_prob = self.vad_model(audio_tensor, RATE).item()
                         else:
@@ -1682,7 +1746,7 @@ class AudioProcessor:
                     return None
 
                 # === Compute type ===
-                compute_type = "int8" if device == "cpu" else "float16" # === Set int8/float16 depending on your GPU (int8 for GTX or float16 for RTX Serries) ===
+                compute_type = "int8" if device == "cpu" else "int8" # === Set int8/float16 depending on your GPU (int8 for GTX or float16 for RTX Serries) ===
 
                 logging.info(f"⏳ Loading Faster-Whisper: {model_name} From {model_path}")
                 logging.info(f"✅ Device: {device} → Compute: {compute_type}")
@@ -1749,9 +1813,9 @@ class AudioProcessor:
 
 class TTSEngine:
     """
-    === TTSEngine — Coqui XTTS-v2 Text-to-Speech Engine ===
-    === Handles model loading, audio generation and playback ===
-    === Decoupled from GUI — communicates via callbacks and threading.Events ===
+    TTSEngine — Coqui XTTS-v2 Text-to-Speech Engine
+    Handles model loading, audio generation and playback
+    Decoupled from GUI — communicates via callbacks and threading.Events
     """
 
     def __init__(self, vu_output_signal, volume_getter, language_getter, output_device_getter, params_getter):
@@ -1791,7 +1855,8 @@ class TTSEngine:
         self.current_tts_stream = None
 
         # === Optional callable(np.int16 chunk @ 24 kHz) — receives every chunk right before it is written to the speakers (AEC reference) ===
-        self.on_playback_chunk  = None
+        self.on_playback_chunk  = None   # === AEC: push_reference(chunk) before each stream.write ===
+        self.on_output_latency  = None   # === AEC: set_output_latency(seconds) once the stream is open ===
 
     # ==================
     # === PUBLIC API ===
@@ -1906,6 +1971,12 @@ class TTSEngine:
                 frames_per_buffer=PLAYBACK_CHUNK
             )
             self.current_tts_stream = stream
+            # === Report output latency to the AEC so AEC3 gets a realistic stream_delay_ms hint ===
+            if self.on_output_latency is not None:
+                try:
+                    self.on_output_latency(stream.get_output_latency())
+                except Exception:
+                    pass
             logging.info("✅ TTS Stream Initialized.")
 
             while not self.tts_event.is_set():
@@ -2115,9 +2186,9 @@ class TTSEngine:
 
 class LLMClient:
     """
-    === LLMClient — LM Studio + MCP Communication Engine ===
-    === Handles: LLM queries, MCP JSON-RPC 2.0, tool chain execution ===
-    === Fully decoupled from GUI via callbacks and config_getter ===
+    LLMClient — LM Studio + MCP Communication Engine
+    Handles: LLM queries, MCP JSON-RPC 2.0, tool chain execution
+    Fully decoupled from GUI via callbacks and config_getter
     """
 
     def __init__(self,
@@ -2413,7 +2484,7 @@ class LLMClient:
             init_result = self.mcp_request_with_retry("initialize", {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "clientInfo": {"name": "Advanced-STS-Local-AI-Assistant", "version": "0.1.14 Beta"}
+                "clientInfo": {"name": "Advanced-STS-Local-AI-Assistant", "version": "0.1.15 Beta"}
             })
 
             if not init_result:
@@ -2782,7 +2853,7 @@ class AIAssistantGUI(QMainWindow):
         super().__init__()
         
         # ====== INITIALIZE GUI ======
-        self.setWindowTitle("= Advanced STS Local AI Assistant 0.1.14 Beta =")
+        self.setWindowTitle("= Advanced STS Local AI Assistant 0.1.15 Beta =")
         self.setGeometry(0, 0, 1326, 663)
         self.setFixedSize(1326, 663)
         
@@ -2813,14 +2884,14 @@ class AIAssistantGUI(QMainWindow):
         self.vad_threshold = VAD_THRESHOLD
         self.vad_min_speech_duration = VAD_MIN_SPEECH_DURATION
         self.vad_min_silence_duration = VAD_MIN_SILENCE_DURATION
-        self.vad_device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.vad_device = "cpu"  # === Fixed: Silero VAD always runs on CPU (Makes AEC more stable on older systems)===
         self.is_recording = False
         self.audio_thread = None
         self.audio_data = None
         self.whisper_language = "en" 
         self.whisper_device = "cuda" if torch.cuda.is_available() else "cpu"  
         self.whisper_model = "small"
-        self.whisper_compute_type = "int8"  # === Set int8/float16 depending on your GPU (int8 for GTX or float16 for RTX Serries) ===
+        self.whisper_compute_type = "int8"
         self.chat_text = None
         self.debug_text = None
         self.vu_level_input = 0
@@ -2902,6 +2973,7 @@ class AIAssistantGUI(QMainWindow):
         )
         # === AEC reference: every TTS chunk also goes to the echo canceller just before it is played ===
         self.tts.on_playback_chunk = self.audio.echo_canceller.push_reference
+        self.tts.on_output_latency = self.audio.echo_canceller.set_output_latency
         self.audio.init_silero_vad()
         self.create_gui()
         self.setup_debug_logging()
@@ -3218,26 +3290,15 @@ class AIAssistantGUI(QMainWindow):
         self.min_silence_value_label = QLabel(f"{self.vad_min_silence_duration:.1f}", vad_frame)
         self.min_silence_value_label.setGeometry(290, 70, 50, 20)
         self.min_silence_value_label.setStyleSheet("color: #FFFFFF; border: none;")
-        
+
         vad_device_label = QLabel("Device", vad_frame)
         vad_device_label.setGeometry(40, 95, 60, 20)
         vad_device_label.setStyleSheet("color: #FFFFFF; border: none;")
-        
-        self.vad_device_group = QButtonGroup(vad_frame)
-        
-        radio_gpu_vad = QRadioButton("GPU", vad_frame)
-        radio_gpu_vad.setGeometry(160, 95, 60, 20)
-        radio_gpu_vad.setStyleSheet("color: #FFFFFF;")
-        radio_gpu_vad.setChecked(torch.cuda.is_available())
-        radio_gpu_vad.toggled.connect(lambda checked: self.on_device_change("vad", "cuda") if checked else None)
-        self.vad_device_group.addButton(radio_gpu_vad, 0)
-        
-        radio_cpu_vad = QRadioButton("CPU", vad_frame)
-        radio_cpu_vad.setGeometry(210, 95, 60, 20)
-        radio_cpu_vad.setStyleSheet("color: #FFFFFF;")
-        radio_cpu_vad.setChecked(not torch.cuda.is_available())
-        radio_cpu_vad.toggled.connect(lambda checked: self.on_device_change("vad", "cpu") if checked else None)
-        self.vad_device_group.addButton(radio_cpu_vad, 1)
+
+        vad_device_value = QLabel("CPU", vad_frame)
+        vad_device_value.setGeometry(190, 95, 60, 20)
+        vad_device_value.setStyleSheet("color: #FFFFFF; border: none;")
+        # === VAD device is fixed to CPU (no selector) — keeps capture real-time under GPU load ===
         
         # ====== COQUI TTS SETTINGS ======
         tts_frame = QGroupBox("Coqui XTTS-V2 Settings", self)
@@ -3863,8 +3924,6 @@ class AIAssistantGUI(QMainWindow):
             radio.toggled.connect(self._mark_modified)
         for radio in self.whisper_model_group.buttons():
             radio.toggled.connect(self._mark_modified)
-        for radio in self.vad_device_group.buttons():
-            radio.toggled.connect(self._mark_modified)
         for radio in self.coqui_device_group.buttons():
             radio.toggled.connect(self._mark_modified)
         for radio in self.wake_word_group.buttons():
@@ -3990,14 +4049,11 @@ class AIAssistantGUI(QMainWindow):
             self.whisper_device = device
             # === Do NOT touch audio.current_whisper_device here: transcribe_audio() compares it with the new ===
             # === device and reloads the model on the next transcription (safe, same thread that uses it) ===
-        elif device_type == "vad":
-            self.vad_device = device
-            self.current_vad_device = device
-            self.audio.init_silero_vad()
         elif device_type == "coqui":
             self.tts.coqui_device = device
             self.current_coqui_device = device
             self.tts.invalidate_latents()
+        # === VAD has no device switch — always CPU ===
 
     def setup_debug_logging(self):
         self.log_emitter = LogEmitter()
@@ -4083,7 +4139,7 @@ class AIAssistantGUI(QMainWindow):
     def _get_audio_config(self):
         # === Returns current audio/STT config dict for AudioProcessor ===
         return {
-            "vad_device":              self.vad_device,
+            "vad_device":              "cpu",  # === Hardcoded — Silero VAD always on CPU ===
             "vad_threshold":           self.vad_threshold,
             "vad_min_speech_duration": self.vad_min_speech_duration,
             "vad_min_silence_duration":self.vad_min_silence_duration,
@@ -4234,8 +4290,8 @@ class AIAssistantGUI(QMainWindow):
 
     def send_manual_query(self):
         """
-        === Handles manual text input from chat input field ===
-        === Routes through same pipeline as voice input ===
+        Handles manual text input from chat input field
+        Routes through same pipeline as voice input
         """
         text = self.chat_input.toPlainText().strip()
         if not text:
@@ -4258,8 +4314,8 @@ class AIAssistantGUI(QMainWindow):
 
     def _process_manual_query_thread(self, text):
         """
-        === Background thread for manual query processing ===
-        === Wake word is bypassed — typing is already an intentional action ===
+        Background thread for manual query processing
+        Wake word is bypassed — typing is already an intentional action
         """
         try:
             # === Manual input always bypasses wake word ===
@@ -4468,10 +4524,9 @@ class AIAssistantGUI(QMainWindow):
             self.vad_min_silence_duration = float(settings['vad_min_silence_duration'])
             self.min_silence_slider.setValue(int(self.vad_min_silence_duration * 10))
 
-        if 'vad_device' in settings:
-            self.vad_device = settings['vad_device']
-            idx = 0 if self.vad_device == "cuda" else 1
-            if self.vad_device_group.button(idx): self.vad_device_group.button(idx).setChecked(True)
+        # === vad_device ignored if present in old profiles — VAD is always CPU ===
+        self.vad_device = "cpu"
+        self.current_vad_device = "cpu"
 
         if 'whisper_language' in settings:
             self.whisper_language = settings['whisper_language']
@@ -4660,7 +4715,7 @@ class AIAssistantGUI(QMainWindow):
         dialog.move(x, y)
 
         # === Version ===
-        version_label = QLabel("Version: 0.1.14 Beta", dialog)
+        version_label = QLabel("Version: 0.1.15 Beta", dialog)
         version_label.setGeometry(140, 2, 200, 20)
         version_label.setStyleSheet("color: #FFFF96; font-weight: bold; font-size: 10pt;")
 
@@ -4876,7 +4931,7 @@ class AIAssistantGUI(QMainWindow):
             'vad_threshold':            str(self.vad_threshold),
             'vad_min_speech_duration':  str(self.vad_min_speech_duration),
             'vad_min_silence_duration': str(self.vad_min_silence_duration),
-            'vad_device':               self.vad_device,
+            'vad_device':               'cpu',  # === Always CPU — kept in profile for backward compatibility ===
             'whisper_language':         self.whisper_language,
             'whisper_device':           self.whisper_device,
             'coqui_device':             self.coqui_device,
@@ -5054,14 +5109,14 @@ class AIAssistantGUI(QMainWindow):
         self.coqui_speed_slider.setValue(10)
         self.coqui_stream_chunk_size = 200
         self.coqui_stream_chunk_size_slider.setValue(200)
-        self.vad_threshold = 0.2
-        self.threshold_slider.setValue(20)
+        self.vad_threshold = 0.5
+        self.threshold_slider.setValue(50)
         self.vad_min_speech_duration = 0.5
         self.min_speech_slider.setValue(5)
         self.vad_min_silence_duration = 0.5
         self.min_silence_slider.setValue(5)
-        self.vad_device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.vad_device_group.button(0 if self.vad_device == "cuda" else 1).setChecked(True)
+        self.vad_device = "cpu"
+        self.current_vad_device = "cpu"
         
         self.whisper_language = "en"
         self.whisper_lang_group.button(1).setChecked(True)
@@ -5090,7 +5145,7 @@ class AIAssistantGUI(QMainWindow):
         self.mcp_group.button(0).setChecked(True)
 
         self.real_talk_enabled = False
-        self.real_talk_group.button(1).setChecked(False)
+        self.real_talk_group.button(1).setChecked(True)     # === button 1 = "No" ===
 
         self.rag_memory_enabled = True
         self.rag_group.button(0).setChecked(True)
